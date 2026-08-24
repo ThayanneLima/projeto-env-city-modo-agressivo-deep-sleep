@@ -4,7 +4,7 @@
 #include <SPI.h>
 #include <SD.h>
 #include <FS.h>
-
+#include <Adafruit_INA219.h>
 #include <lmic.h>
 #include <hal/hal.h>
 
@@ -15,6 +15,10 @@
 #include "mux.hpp"
 #include "aqm_envcity_config.h"
 #include "Alphasense_GasSensors.hpp"
+
+#include "PowerMode.h"
+#include "BatteryManager.h"
+#include "SystemManager.h"
 
 // CONFIGS --------------------------------------------------------------------------------------------------------------
 
@@ -54,18 +58,20 @@ uint8_t readReg(uint8_t reg) {
 }
 
 // chaves de autenticação OTAA
-
+/*
 #define _APPEUI_KEY_ 0x20, 0x3D, 0x9A, 0xFE, 0xFF, 0xEB, 0x27, 0xB8                                                 // lsb
 #define _DEVEUI_KEY_ 0x0C, 0x4D, 0x07, 0xD0, 0x7E, 0xD5, 0xB3, 0x70                                                 // lsb
 #define _APPKEY_KEY_ 0xE9, 0xEA, 0x48, 0x48, 0x79, 0x2A, 0xC3, 0x18, 0x38, 0x7C, 0x75, 0xAC, 0x58, 0x10, 0x9B, 0x4E // msb
+*/
 
-/*
 #define _APPEUI_KEY_ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00                                                 // lsb
 #define _DEVEUI_KEY_ 0xAA, 0x4D, 0x07, 0xD0, 0x7E, 0xD5, 0xB3, 0x70                                                 // lsb
 #define _APPKEY_KEY_ 0xFD, 0xE1, 0x58, 0x5F, 0x53, 0x5E, 0x1D, 0xDC, 0x79, 0x47, 0x7E, 0xA5, 0xA2, 0x02, 0xBD, 0x0C // msb
-*/
+
 // Tempos em segundos
-#define _INTERVALO_ENVIO_ 30 // em minutos
+#define _INTERVALO_ENVIO_ 30 // em minutos (modos Active/ModemSleep/LightSleep)
+#define _INTERVALO_ENVIO_DEEP_ 90 // em minutos (quando em DeepSleep, bateria <= 3.5V)
+#define _INTERVALO_AMOSTRAGEM_ 60 // em segundos (amostragem periodica dos sensores durante o ciclo)
 
 // I2C
 #define _SDA_ 10
@@ -76,20 +82,61 @@ uint8_t readReg(uint8_t reg) {
 
 HardwareSerial UART_HELTEC(2);
 const unsigned TX_INTERVAL = (_INTERVALO_ENVIO_ * 60);
+const unsigned TX_INTERVAL_DEEP = (_INTERVALO_ENVIO_DEEP_ * 60);
 unsigned long intervaloEnvioAtual = 0;
 
 #define WAKEUP_BEFORE_TX 120
 #define SLEEP_TIME_US ((TX_INTERVAL - WAKEUP_BEFORE_TX) * 1000000ULL)
+#define SLEEP_TIME_US_DEEP ((TX_INTERVAL_DEEP - WAKEUP_BEFORE_TX) * 1000000ULL)
 
-enum EnergyMode
-{
-  ACTIVE_MODE,
-  MODEM_SLEEP_MODE,
-  LIGHT_SLEEP_MODE,
-  DEEP_SLEEP_MODE
-};
+Adafruit_INA219  ina219(0x40);
 
-EnergyMode modoAtual = LIGHT_SLEEP_MODE;
+// Gerenciamento de energia --------------------------------------------------
+ActiveMode      activeMode;
+ModemSleepMode  modemSleepMode;
+LightSleepMode  lightSleepMode;
+DeepSleepMode   deepSleepMode;
+BatteryManager  batteryManager(ina219, activeMode, modemSleepMode, lightSleepMode, deepSleepMode);
+SystemManager   systemManager(ina219, batteryManager);
+SensorData      batteryData;
+PowerMode*      selectedMode = &activeMode;
+volatile bool   pendingSleep = false;
+
+// Energia acumulada em RTC slow memory: sobrevive a resets de DeepSleep
+// (mas nao a power-loss completo). Restaurada no setup() e atualizada
+// apos cada leitura do INA219 (dentro de read_sensors).
+RTC_DATA_ATTR uint32_t rtc_energia_mWh = 0;
+
+// Acumuladores para agregacao das leituras do INA219 durante o ciclo de TX.
+// Cada amostra (a cada _INTERVALO_AMOSTRAGEM_ segundos) soma aqui; ao enviar,
+// o pacote LoRa carrega a MEDIA em vez de uma leitura instantanea.
+static uint32_t acc_count              = 0;
+static uint64_t acc_tensao_mV_sum      = 0;
+static int64_t  acc_corrente_x10mA_sum = 0;
+static uint64_t acc_potencia_mW_sum    = 0;
+
+static inline void reset_accumulators() {
+  acc_count = 0;
+  acc_tensao_mV_sum = 0;
+  acc_corrente_x10mA_sum = 0;
+  acc_potencia_mW_sum = 0;
+}
+
+// Configura o INA219 para o modo de MAIOR PRECISAO (menor ruido):
+//   BRNG=0 (16V), PG=/1 (±40mV) -> compativel com setCalibration_16V_400mA
+//   BADC = SADC = 0b1111 -> 12 bits com 128 amostras de averaging interno
+//   MODE = 0b111 -> shunt + bus continuo
+// Tempo por conversao: ~68,10 ms. Registrador CONFIG = 0x07FF.
+static void ina219_set_high_precision() {
+  const uint16_t cfg = 0x07FF;
+  Wire.beginTransmission(0x40);
+  Wire.write(0x00); // CONFIG register
+  Wire.write((uint8_t)((cfg >> 8) & 0xFF));
+  Wire.write((uint8_t)(cfg & 0xFF));
+  Wire.endTransmission();
+}
+// ---------------------------------------------------------------------------
+
 bool permitirEnvioLora = true;
 bool permitirSD = true;
 
@@ -159,10 +206,6 @@ Alphasense_OX ox(param4);
 AlphasenseSensorParam param6 = {"SO2", SO2B4_n, 0.8, 361, 350, 363, 0.29, 335, 343, 0};
 Alphasense_SO2 so2(param6);
 
-void enviarStatusHeltec(const char *msg)
-{
-  UART_HELTEC.println(msg);
-}
 
 bool isValid(float value)
 {
@@ -365,19 +408,36 @@ void setup_sd()
   {
     Serial.println("SD: arquivo data.csv nao existe");
     Serial.println("SD: Criando arquivo...");
-    writeFile(SD, "/data.csv", "DATA; HORA; TEMPERATURA; HUMIDADE; CO_PPB; CO_WE; CO_AE; NO2_PPB; NO2_WE; NO2_AE; OX_PPB; OX_WE; OX_AE; NH3_PPB; NH3_WE; NH3_AE; \r\n");
+    writeFile(SD, "/data.csv", "DATA; HORA; TEMPERATURA; HUMIDADE; CO_PPB; CO_WE; CO_AE; NO2_PPB; NO2_WE; NO2_AE; OX_PPB; OX_WE; OX_AE; NH3_PPB; NH3_WE; NH3_AE; ENERGIA_mWh; \r\n");
   }
   else
   {
     Serial.println("SD: arquivo ja existe");
   }
   file.close();
+
+  // Arquivo detalhado de amostragem do INA219 (1 linha por amostra).
+  File file2 = SD.open("/ina219.csv");
+  if (!file2)
+  {
+    Serial.println("SD: arquivo ina219.csv nao existe");
+    Serial.println("SD: Criando arquivo ina219.csv...");
+    writeFile(SD, "/ina219.csv", "DATA; HORA; TENSAO_mV; CORRENTE_x10mA; POTENCIA_mW; ENERGIA_mWh; MODO_ENERGIA; \r\n");
+  }
+  else
+  {
+    Serial.println("SD: arquivo ina219.csv ja existe");
+  }
+  file2.close();
 }
 // SD --------------------------------------------------------------------------------------------------------------------
 
 // SHT -------------------------------------------------------------------------------------------------------------------
 Adafruit_SHT31 sht = Adafruit_SHT31();
 int16_t temp = 0, umid = 0;
+
+uint16_t tensao_mV         = 0;    // Tensão da bateria em mV
+int16_t  corrente_x10mA    = 0;    // Corrente mA * 10
 
 void sht_setup()
 {
@@ -476,6 +536,8 @@ void build_packet_to_SD(bool print)
   leitura.concat(String(readings.analog[SO2_WE_PIN], 5));
   leitura.concat(";");
   leitura.concat(String(readings.analog[SO2_AE_PIN], 5));
+  leitura.concat(";");
+  leitura.concat(String(batteryData.energia_mWh));
   leitura.concat("; \r\n");
 
   if (print)
@@ -491,6 +553,26 @@ void read_sensors(bool print)
   ads_all_read(readings.analog);
   rtc_read();
 
+  // Bateria: preenche batteryData (tensão, corrente, potência, energia)
+  // e seleciona o modo de energia com base na tensão via BatteryManager.
+  systemManager.read_sensors(batteryData);
+  selectedMode = &systemManager.update_mode(batteryData);
+
+  // Persiste a energia acumulada em RTC slow memory para sobreviver
+  // a reinicios de DeepSleep.
+  rtc_energia_mWh = batteryData.energia_mWh;
+
+  if (print)
+  {
+    Serial.printf("Bateria: %u mV, %d x10mA, %u mW | E=%u mWh | Modo: %s (id=%u)\n",
+                  batteryData.tensao_mV,
+                  batteryData.corrente_x10mA,
+                  batteryData.potencia_mW,
+                  batteryData.energia_mWh,
+                  selectedMode->name(),
+                  batteryData.modo_energia);
+  }
+
   // temperatura e humidade
   readings.temp = sht_read(true);
   readings.humidity = sht_read(false);
@@ -500,17 +582,69 @@ void read_sensors(bool print)
   ox.fourAlgorithms(1000 * readings.analog[OX_WE_PIN], 1000 * readings.analog[OX_AE_PIN], readings.ox_ppb, readings.no2_best_value, readings.temp);
   so2.fourAlgorithms(1000 * readings.analog[SO2_WE_PIN], 1000 * readings.analog[SO2_AE_PIN], readings.so2_ppb, readings.temp);
 
-  build_packet_to_SD(print);
+  // Observacao: a gravacao em /data.csv NAO ocorre mais aqui. Ela agora acontece
+  // apenas no momento da transmissao (build_packet), 1 linha por envio.
   if (print)
     print_sensors();
 
-  enviarStatusHeltec("LEITURA_OK");
 }
 
-void build_packet(uint8_t packet[27])
+// Grava uma linha por amostra no arquivo detalhado /ina219.csv.
+// Formato: DATA; HORA; TENSAO_mV; CORRENTE_x10mA; POTENCIA_mW; MODO_ENERGIA
+static void append_ina219_sample_to_sd()
+{
+  String line;
+  line += String(readings.data[DAY]);   line += "/";
+  line += String(readings.data[MONTH]); line += "/";
+  line += String(readings.data[YEAR]);  line += ";";
+  line += String(readings.data[HOUR]);  line += ":";
+  line += String(readings.data[MIN]);   line += ":";
+  line += String(readings.data[SEC]);   line += ";";
+  line += String(batteryData.tensao_mV);      line += ";";
+  line += String(batteryData.corrente_x10mA); line += ";";
+  line += String(batteryData.potencia_mW);    line += ";";
+  line += String(batteryData.energia_mWh);    line += ";";
+  line += String((unsigned)batteryData.modo_energia);
+  line += "; \r\n";
+  appendFile(SD, "/ina219.csv", line.c_str());
+}
+
+// Passo de amostragem periodica (chamado a cada _INTERVALO_AMOSTRAGEM_ s):
+//   1) le todos os sensores (INA219 em alta precisao ja pela config global)
+//   2) acumula tensao/corrente/potencia para a media do ciclo
+//   3) grava linha detalhada em /ina219.csv
+static void sample_step()
+{
+  read_sensors(true);
+
+  acc_count++;
+  acc_tensao_mV_sum      += batteryData.tensao_mV;
+  acc_corrente_x10mA_sum += batteryData.corrente_x10mA;
+  acc_potencia_mW_sum    += batteryData.potencia_mW;
+
+  append_ina219_sample_to_sd();
+}
+
+void build_packet(uint8_t packet[33])
 {
   // rtc_read(true);
   read_sensors(true);
+
+  // Substitui a leitura instantanea da bateria pela MEDIA do ciclo,
+  // se houve amostras acumuladas (nao ocorre em DeepSleep, que faz 1 leitura/ciclo).
+  if (acc_count > 0) {
+    batteryData.tensao_mV      = (uint16_t)(acc_tensao_mV_sum / acc_count);
+    batteryData.corrente_x10mA = (int16_t)(acc_corrente_x10mA_sum / (int64_t)acc_count);
+    batteryData.potencia_mW    = (uint16_t)(acc_potencia_mW_sum / acc_count);
+    Serial.printf("Media do ciclo (n=%u): %u mV, %d x10mA, %u mW\n",
+                  (unsigned)acc_count,
+                  batteryData.tensao_mV,
+                  batteryData.corrente_x10mA,
+                  batteryData.potencia_mW);
+  }
+
+  // Grava 1 linha por envio no arquivo agregado /data.csv (comportamento original).
+  build_packet_to_SD(true);
 
   uint16_t aux = readings.temp * 100;
   packet[0] = (aux >> 8) & 0xFF;
@@ -555,8 +689,23 @@ void build_packet(uint8_t packet[27])
   packet[24] = readings.data[MIN];
   packet[25] = readings.data[SEC];
 
-  // Modo de energia atual: 0=ACTIVE, 1=MODEM_SLEEP, 2=LIGHT_SLEEP, 3=DEEP_SLEEP
-  packet[26] = (uint8_t)modoAtual;
+  // --- Bateria (INA219) + energia + modo de energia ---
+  // Tensão em mV (uint16, big-endian)
+  packet[26] = (batteryData.tensao_mV >> 8) & 0xFF;
+  packet[27] = batteryData.tensao_mV & 0xFF;
+  // Corrente em mA*10 (int16, big-endian)
+  uint16_t cor = (uint16_t)batteryData.corrente_x10mA;
+  packet[28] = (cor >> 8) & 0xFF;
+  packet[29] = cor & 0xFF;
+  // Energia acumulada em mWh (uint16, big-endian, saturado em 65535 mWh).
+  // Uma bateria 3.7V/2000mAh tem ~7400 mWh, entao 16 bits sao suficientes.
+  uint32_t e = batteryData.energia_mWh;
+  uint16_t e16 = (e > 0xFFFFu) ? 0xFFFFu : (uint16_t)e;
+  packet[30] = (e16 >> 8) & 0xFF;
+  packet[31] = e16 & 0xFF;
+  // Modo de energia (0=Active,1=ModemSleep,2=LightSleep,3=DeepSleep)
+  packet[32] = batteryData.modo_energia;
+
 }
 
 /*void reading_loop(bool print)
@@ -584,43 +733,9 @@ void os_getDevKey(u1_t *buf) { memcpy_P(buf, APPKEY, 16); }
 
 static osjob_t sendjob;
 void do_send(osjob_t *j);
-void verificarUART();
 
-// Aplica o modo de energia atual. Retorna true se entrou em light-sleep
-// (para o chamador saber que o fluxo pode continuar apos o wake).
-// Em deep-sleep a funcao nao retorna (o chip reseta ao acordar).
-static void aplicarSleepConformeModo()
-{
-  // Da uma ultima chance do Heltec atualizar o modo antes de decidir.
-  verificarUART();
 
-  if (modoAtual == ACTIVE_MODE)
-  {
-    enviarStatusHeltec("ACTIVE");
-    setCpuFrequencyMhz(240);
-  }
-  else if (modoAtual == MODEM_SLEEP_MODE)
-  {
-    enviarStatusHeltec("MODEM_SLEEP");
-    setCpuFrequencyMhz(80);
-  }
-  else if (modoAtual == LIGHT_SLEEP_MODE)
-  {
-    enviarStatusHeltec("SLEEP_LIGHT");
-    delay(100);
-    esp_sleep_enable_timer_wakeup(SLEEP_TIME_US);
-    esp_light_sleep_start();
-  }
-  else if (modoAtual == DEEP_SLEEP_MODE)
-  {
-    enviarStatusHeltec("SLEEP_DEEP");
-    delay(100);
-    esp_sleep_enable_timer_wakeup(SLEEP_TIME_US);
-    esp_deep_sleep_start();
-  }
-}
-
-static uint8_t payload[27];
+static uint8_t payload[33];
 
 const lmic_pinmap lmic_pins = {
     .nss = _RFM_NSS_,
@@ -657,14 +772,15 @@ void onEvent(ev_t ev)
     Serial.println(F("EV_JOIN_FAILED"));
     LMIC_setLinkCheckMode(0);
     // Sem rede, agenda proxima tentativa e dorme mesmo assim para poupar bateria.
-    os_setTimedCallback(&sendjob, os_getTime() + sec2osticks(TX_INTERVAL), do_send);
-    aplicarSleepConformeModo();
+    os_setTimedCallback(&sendjob,
+                        os_getTime() + sec2osticks(
+                          (selectedMode == &deepSleepMode) ? TX_INTERVAL_DEEP : TX_INTERVAL),
+                        do_send);
     break;
   case EV_REJOIN_FAILED:
     Serial.println(F("EV_REJOIN_FAILED"));
     break;
   case EV_TXCOMPLETE:
-    enviarStatusHeltec("TX_OK");
     Serial.println(F("EV_TXCOMPLETE (includes waiting for RX windows)"));
     if (LMIC.txrxFlags & TXRX_ACK)
       Serial.println(F("Received ack"));
@@ -680,10 +796,9 @@ void onEvent(ev_t ev)
       Serial.print(F("Dados recebidos: "));
       Serial.write(dados_recebidos);
     }
-    // Agenda a transmissão automática ANTES do sleep, para que a agenda do LMIC
-    // não conte o tempo em que o chip esta dormindo.
-    os_setTimedCallback(&sendjob, os_getTime() + sec2osticks(TX_INTERVAL), do_send);
-    aplicarSleepConformeModo();
+    // Sinaliza que o ciclo terminou. O loop() aplicará o modo de energia
+    // selecionado (BatteryManager) e, ao acordar, disparará novo do_send().
+    pendingSleep = true;
     break;
   case EV_LOST_TSYNC:
     Serial.println(F("EV_LOST_TSYNC"));
@@ -732,7 +847,6 @@ void do_send(osjob_t *j)
     LMIC_setTxData2(1, payload, sizeof(payload), 0);
     Serial.println(F("Sended"));
   }
-  enviarStatusHeltec("TX_START");
 }
 // LMIC -----------------------------------------------------------------------------------------------------------------
 
@@ -743,10 +857,6 @@ void setup()
   Serial.setDebugOutput(true);
   Serial.flush();
 
-  UART_HELTEC.begin(115200, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
-  Serial.println("UART Heltec OK");
-
-  enviarStatusHeltec("BOOT_OK");
   Serial.println("=== BOOT OK ===");
   Serial.flush();
   Serial.println("1 - MUX...");
@@ -761,6 +871,22 @@ void setup()
   Serial.println("4 - Wire OK");
   Serial.flush();
   delay(100);
+
+  // Inicializa o INA219 (medição de bateria).
+  if (!ina219.begin()) {
+    Serial.println(F("ERRO: INA219 nao encontrado. Verifique conexoes I2C."));
+    while (true) { delay(1000); }
+  }
+  ina219.setCalibration_16V_400mA();
+  // Sobrescreve o CONFIG do INA219 para o modo de MAIOR PRECISAO
+  // (12 bits com 128 amostras de averaging interno, ~68 ms/leitura).
+  ina219_set_high_precision();
+  Serial.println(F("INA219 inicializado (12b + 128x avg)."));
+  systemManager.init();
+  // Restaura a energia acumulada preservada em RTC memory (se houve
+  // wakeup de DeepSleep). Em boot frio rtc_energia_mWh = 0.
+  systemManager.set_energia_mWh(rtc_energia_mWh);
+  Serial.printf("Energia acumulada restaurada: %u mWh\n", rtc_energia_mWh);
 
   Serial.println("7 - ADS...");
   Serial.flush();
@@ -805,46 +931,60 @@ void setup()
   Serial.flush();
 }
 
-void aplicarModoEnergia(char cmd)
-{
-  switch (cmd)
-  {
-  case 'A':
-    modoAtual = ACTIVE_MODE;
-    Serial.println("Modo: ACTIVE");
-    break;
 
-  case 'M':
-    modoAtual = MODEM_SLEEP_MODE;
-    Serial.println("Modo: MODEM SLEEP");
-    break;
-
-  case 'L':
-    modoAtual = LIGHT_SLEEP_MODE;
-    Serial.println("Modo: LIGHT SLEEP");
-    break;
-
-  case 'D':
-    modoAtual = DEEP_SLEEP_MODE;
-    Serial.println("Modo: DEEP SLEEP");
-    break;
-  }
-}
-// A UART apenas define o próximo modo.
-// O modo de economia só será aplicado após EV_TXCOMPLETE,
-// para garantir que a transmissão LoRa foi finalizada.
-
-void verificarUART()
-{
-  if (UART_HELTEC.available())
-  {
-    char cmd = UART_HELTEC.read();
-    aplicarModoEnergia(cmd);
-  }
-}
 
 void loop()
 {
-  verificarUART();
   os_runloop_once();
+
+  // Após EV_TXCOMPLETE, aplica o modo de energia escolhido pelo BatteryManager.
+  // Só entra em sleep quando o LMIC não tiver mais nada pendente para evitar
+  // interromper janelas de RX ou retransmissões.
+  if (pendingSleep && !(LMIC.opmode & (OP_TXRXPEND | OP_JOINING | OP_TXDATA)))
+  {
+    pendingSleep = false;
+
+    // Acumuladores foram consumidos no build_packet(); zera para o proximo ciclo.
+    reset_accumulators();
+
+    if (selectedMode == &deepSleepMode) {
+      // Bateria <= 3.5V: DeepSleep dorme o ciclo inteiro (90 min).
+      // O chip reinicia ao acordar, entao NAO ha amostragem intermediaria -
+      // volta ao comportamento original de 1 leitura por ciclo.
+      Serial.printf("Entrando em modo: %s por %llu us (sem amostragem)\n",
+                    selectedMode->name(), (unsigned long long)SLEEP_TIME_US_DEEP);
+      Serial.flush();
+      selectedMode->enter_mode(SLEEP_TIME_US_DEEP);
+      // Nunca chega aqui em DeepSleep (o chip reinicia).
+      do_send(&sendjob);
+    } else {
+      // Modos com RAM preservada (Active / ModemSleep / LightSleep):
+      // amostra periodicamente ao longo do ciclo, acumula media da bateria
+      // e grava log detalhado em /ina219.csv.
+      const unsigned samples_needed = TX_INTERVAL / _INTERVALO_AMOSTRAGEM_;
+      const uint64_t sample_sleep_us = (uint64_t)_INTERVALO_AMOSTRAGEM_ * 1000000ULL;
+
+      for (unsigned i = 0; i < samples_needed; i++) {
+        Serial.printf("[amostra %u/%u] dormindo %us em %s\n",
+                      i + 1, samples_needed,
+                      (unsigned)_INTERVALO_AMOSTRAGEM_,
+                      selectedMode->name());
+        Serial.flush();
+
+        selectedMode->enter_mode(sample_sleep_us);
+        sample_step();
+
+        // Se a tensao caiu para faixa de DeepSleep durante o ciclo,
+        // interrompe cedo para nao chamar deep_sleep dentro do loop
+        // (perderia RAM/acumuladores). O envio proximo cuida da agregacao.
+        if (selectedMode == &deepSleepMode) {
+          Serial.println("Bateria caiu para faixa DeepSleep; encerrando ciclo antes.");
+          break;
+        }
+      }
+
+      // Ao final do ciclo, dispara a transmissao com as medias acumuladas.
+      do_send(&sendjob);
+    }
+  }
 }

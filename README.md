@@ -1,4 +1,4 @@
-# EnvCity com Gerenciamento de Energia via UART
+# EnvCity com Gerenciamento de Energia e modo Deep-sleep agressivo 
 
 ## Sobre o projeto
 
